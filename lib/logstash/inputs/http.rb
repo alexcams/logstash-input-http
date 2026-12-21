@@ -134,6 +134,10 @@ class LogStash::Inputs::Http < LogStash::Inputs::Base
 
   config :response_code, :validate => [200, 201, 202, 204], :default => 200
 
+  # The body of the response returned when a request is processed successfully.
+  # Not sent when `response_code` is 204.
+  config :response_content, :validate => :string, :default => 'ok'
+
   # Obsolete Settings
   config :ssl, :obsolete => "Set 'ssl_enabled' instead."
   config :keystore, :obsolete => "Set 'ssl_keystore_path' instead."
@@ -176,6 +180,8 @@ class LogStash::Inputs::Http < LogStash::Inputs::Base
 
     validate_ssl_settings!
 
+    validate_dump_size_system_property!
+    
     if @user && @password
       token = Base64.strict_encode64("#{@user}:#{@password.value}")
       @auth_token = "Basic #{token}"
@@ -190,6 +196,13 @@ class LogStash::Inputs::Http < LogStash::Inputs::Base
     require "logstash/inputs/http/message_handler"
     message_handler = MessageHandler.new(self, @codec, @codecs, @auth_token)
     @http_server = create_http_server(message_handler)
+    begin
+      logger.debug("Binding http input to port", :address => "#{@host}:#{@port}", :ssl_enabled => @ssl_enabled)
+      @http_server.bind
+    rescue java.net.BindException => bind_exception
+      @http_server.close rescue nil
+      fail LogStash::ConfigurationError, "could not bind to #{@host}:#{@port}; #{bind_exception.message}"
+    end
 
     @remote_host_target_field ||= ecs_select[disabled: "host", v1: "[host][ip]"]
     @request_headers_target_field ||= ecs_select[disabled: "headers", v1: "[@metadata][input][http][request][headers]"]
@@ -269,6 +282,12 @@ class LogStash::Inputs::Http < LogStash::Inputs::Base
       [http_host, nil]
     end
   end
+  
+  def validate_dump_size_system_property!
+    java_import org.logstash.plugins.inputs.http.util.WireLogger
+    WireLogger.validate_dump_size_property
+  end
+  private :validate_dump_size_system_property!
 
   def validate_ssl_settings!
     ssl_config_name = original_params.include?('ssl') ? 'ssl' : 'ssl_enabled'
@@ -325,7 +344,7 @@ class LogStash::Inputs::Http < LogStash::Inputs::Base
   def create_http_server(message_handler)
     org.logstash.plugins.inputs.http.NettyHttpServer.new(
       @id, @host, @port, message_handler, build_ssl_params, @threads,
-      @max_pending_requests, @max_content_length, @response_code)
+      @max_pending_requests, @max_content_length, @response_code, @response_content)
   end
 
   def build_ssl_params

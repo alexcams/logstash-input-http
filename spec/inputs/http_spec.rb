@@ -11,6 +11,17 @@ require 'inputs/helpers'
 
 java_import "io.netty.handler.ssl.util.SelfSignedCertificate"
 
+shared_examples "decodes message with charset" do |charset|
+  let(:headers) { { "content-type" => "application/json; charset=#{charset}" } }
+  let(:body) { '{"msg":"A Coruña"}'.encode(charset) }
+
+  it "should decode the message accordingly" do
+    client.post("http://127.0.0.1:#{port}/meh.json", :headers => headers, :body => body).call
+    event = logstash_queue.pop
+    expect(event.get("msg")).to eq("A Coruña")
+  end
+end
+
 describe LogStash::Inputs::Http do
 
   before do
@@ -20,15 +31,29 @@ describe LogStash::Inputs::Http do
   let(:client) { Manticore::Client.new(client_options) }
   let(:client_options) { { } }
   let(:logstash_queue) { Queue.new }
-  let(:port) { rand(5000) + 1025 }
+  let(:port) { find_available_port }
   let(:url) { "http://127.0.0.1:#{port}" }
 
   let(:config) { { "port" => port } }
 
-  subject { described_class.new(config) }
+  subject(:plugin) { described_class.new(config) }
 
   it_behaves_like "an interruptible input plugin" do
     let(:config) { { "port" => port } }
+  end
+
+  context "when port is unavailable" do
+    around(:each) do |example|
+      with_bound_port(port: port, &example)
+    end
+
+    after(:each) { plugin.stop }
+
+    it "raises a helpful exception" do
+      expect { plugin.register }
+        .to raise_error(LogStash::ConfigurationError)
+               .with_message(a_string_including("could not bind to #{plugin.host}:#{plugin.port}"))
+    end
   end
 
   after :each do
@@ -44,50 +69,42 @@ describe LogStash::Inputs::Http do
     end
 
     describe "handling overflowing requests with a 429" do
-      let(:logstash_queue_size) { rand(10) + 1 }
-      let(:max_pending_requests) { rand(5) + 1 }
-      let(:threads) { rand(4) + 1 }
+      let(:logstash_queue_size) { 1 }
+      let(:max_pending_requests) { 1 }
+      let(:threads) { 1 }
       let(:logstash_queue) { SizedQueue.new(logstash_queue_size) }
       let(:client_options) { {
-        "request_timeout" => 0.1,
-        "connect_timeout" => 3,
-        "socket_timeout" => 0.1
+        request_timeout: 5,
+        connect_timeout: 3,
+        socket_timeout: 0.5
       } }
 
       let(:config) { { "port" => port, "threads" => threads, "max_pending_requests" => max_pending_requests } }
 
       context "when sending more requests than queue slots" do
         it "rejects additional incoming requests with HTTP 429" do
-          # these will queue and return 200
-          logstash_queue_size.times.each do |i|
+          # fill the pipeline queue so the next push blocks the server worker
+          logstash_queue_size.times do
             response = client.post("http://127.0.0.1:#{port}", :body => '{}').call
             expect(response.code).to eq(200)
           end
 
-          # these will block
-          blocked_calls = (threads + max_pending_requests).times.map do
-            Thread.new do
-              begin
-                {:result => client.post("http://127.0.0.1:#{port}", :body => '{}').call}
-              rescue Manticore::SocketException, Manticore::SocketTimeout => e
-                {:exception => e}
-              end
+          # a blocked request holds its slot even after the client times out, so sending
+          # sequentially fills every worker and backlog slot before the next 429
+          blocked = 0
+          response = nil
+          deadline = Time.now + 30
+          until response && response.code == 429
+            raise "server never returned 429 (blocked=#{blocked})" if Time.now > deadline
+            begin
+              response = client.post("http://127.0.0.1:#{port}", :body => '{}').call
+            rescue Manticore::SocketTimeout
+              blocked += 1
             end
           end
 
-          sleep 1 # let those requests go, but not so long that our block-detector starts emitting 429's
-
-          # by now we should be rejecting with 429 since the backlog is full
-          response = client.post("http://127.0.0.1:#{port}", :body => '{}').call
           expect(response.code).to eq(429)
-
-          # ensure that our blocked connections did block
-          aggregate_failures do
-            blocked_calls.map(&:value).each do |blocked|
-              expect(blocked[:result]).to be_nil
-              expect(blocked[:exception]).to be_a_kind_of Manticore::SocketTimeout
-            end
-          end
+          expect(blocked).to eq(threads + max_pending_requests)
         end
       end
     end
@@ -98,9 +115,9 @@ describe LogStash::Inputs::Http do
       let(:threads) { rand(4) + 1 }
       let(:logstash_queue) { SizedQueue.new(logstash_queue_size) }
       let(:client_options) { {
-        "request_timeout" => 0.1,
-        "connect_timeout" => 3,
-        "socket_timeout" => 0.1
+        request_timeout: 5,
+        connect_timeout: 3,
+        socket_timeout: 1
       } }
 
       let(:config) { { "port" => port, "threads" => threads, "max_pending_requests" => max_pending_requests } }
@@ -207,6 +224,16 @@ describe LogStash::Inputs::Http do
                       :body => { "message_body" => "Hello" }.to_json).call
           event = logstash_queue.pop
           expect(event.get("message_body")).to eq("Hello")
+        end
+      end
+      
+      context "when receiving a request with content-type specifying charset" do
+        context "ISO-8859-1" do
+          it_behaves_like "decodes message with charset", "ISO-8859-1"
+        end
+
+        context "UTF-8" do
+          it_behaves_like "decodes message with charset", "utf-8"
         end
       end
     end
@@ -442,6 +469,137 @@ describe LogStash::Inputs::Http do
         end
       end
     end
+    describe "response content" do
+      let(:url) { "http://127.0.0.1:#{port}" }
+      let(:response) { client.post(url, :body => "hello").call }
+      let(:response_headers) { response.headers.to_hash }
+
+      context "by default" do
+        it "responds with 'ok' as text/plain" do
+          expect(response.body).to eq("ok")
+          expect(response_headers).to include("content-type" => "text/plain", "content-length" => "2")
+        end
+      end
+
+      context "when response_content and a Content-Type response header are configured" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_content" => '{"errors": false}',
+                                             "response_headers" => { "Content-Type" => "application/json" }) }
+        it "responds with the configured body and content type" do
+          expect(response.body).to eq('{"errors": false}')
+          expect(response_headers).to include("content-type" => "application/json", "content-length" => "17")
+        end
+      end
+
+      context "when response_content is configured without a Content-Type response header" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_content" => "custom",
+                                             "response_headers" => { "x-custom" => "yes" }) }
+        it "falls back to text/plain and keeps the other headers" do
+          expect(response.body).to eq("custom")
+          expect(response_headers).to include("content-type" => "text/plain", "x-custom" => "yes")
+        end
+      end
+
+      context "when response_content is empty" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_content" => "") }
+        it "responds with an empty body" do
+          expect(response.code).to eq(200)
+          expect(response.body.to_s).to eq("")
+          expect(response_headers).to include("content-length" => "0")
+        end
+      end
+
+      context "when response_content has multi-byte characters" do
+        let(:content) { "ñandú ✓ 日本語" }
+        subject { LogStash::Inputs::Http.new("port" => port, "response_content" => content) }
+        it "encodes it as UTF-8 and sets Content-Length in bytes" do
+          expect(response.body.dup.force_encoding("UTF-8")).to eq(content)
+          expect(response_headers).to include("content-length" => content.bytesize.to_s)
+        end
+      end
+
+      context "when response_content is configured with response_code 204" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_code" => 204, "response_content" => "ignored") }
+        it "does not send a body" do
+          expect(response.code).to eq(204)
+          expect(response.body.to_s).to eq("")
+        end
+      end
+
+      context "when response_content is configured with a non-default response_code" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_code" => 202, "response_content" => "accepted") }
+        it "sends the body with that code" do
+          expect(response.code).to eq(202)
+          expect(response.body).to eq("accepted")
+        end
+      end
+
+      context "when called repeatedly and concurrently" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_content" => '{"errors": false}',
+                                             "response_headers" => { "Content-Type" => "application/json" }) }
+        it "returns the same intact body every time" do
+          bodies = 4.times.map do
+            Thread.new { 25.times.map { client.post(url, :body => "hello").call.body } }
+          end.flat_map(&:value)
+          expect(bodies.size).to eq(100)
+          expect(bodies.uniq).to eq(['{"errors": false}'])
+        end
+      end
+
+      context "when the request is unauthorized" do
+        subject { LogStash::Inputs::Http.new("port" => port, "user" => "test", "password" => "pwd",
+                                             "response_content" => "custom") }
+        it "does not use the configured content" do
+          expect(response.code).to eq(401)
+          expect(response.body.to_s).not_to include("custom")
+        end
+      end
+    end
+
+    describe "response_headers" do
+      let(:url) { "http://127.0.0.1:#{port}" }
+      let(:response) { client.post(url, :body => "hello").call }
+      let(:response_headers) { response.headers.to_hash }
+
+      context "with a custom Content-Type" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_headers" => { "Content-Type" => "text/csv" }) }
+        it "is not overwritten with text/plain" do
+          expect(response_headers).to include("content-type" => "text/csv")
+          expect(response.body).to eq("ok")
+        end
+      end
+
+      context "with a lower-case content-type" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_headers" => { "content-type" => "application/json" }) }
+        it "is not overwritten with text/plain" do
+          expect(response_headers).to include("content-type" => "application/json")
+        end
+      end
+
+      context "with a custom Content-Type and other headers" do
+        subject { LogStash::Inputs::Http.new("port" => port,
+                                             "response_headers" => { "Content-Type" => "text/html", "x-one" => "1", "x-two" => "2" }) }
+        it "keeps all of them" do
+          expect(response_headers).to include("content-type" => "text/html", "x-one" => "1", "x-two" => "2")
+        end
+      end
+
+      context "with a Content-Length" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_headers" => { "Content-Length" => "999" }) }
+        it "is still computed from the actual body" do
+          expect(response_headers).to include("content-length" => "2")
+          expect(response.body).to eq("ok")
+        end
+      end
+
+      context "with a custom Content-Type and response_code 204" do
+        subject { LogStash::Inputs::Http.new("port" => port, "response_code" => 204,
+                                             "response_headers" => { "Content-Type" => "application/json" }) }
+        it "sends no body" do
+          expect(response.code).to eq(204)
+          expect(response.body.to_s).to eq("")
+        end
+      end
+    end
   end
 
   describe "ECS support", :ecs_compatibility_support, :aggregate_failures do
@@ -594,6 +752,7 @@ describe LogStash::Inputs::Http do
     context "during run" do
       let(:http_server) do
         http_server = double(:http_server)
+        allow(http_server).to receive(:bind)
         allow(http_server).to receive(:close)
         allow(http_server).to receive(:run)
         http_server
@@ -643,6 +802,7 @@ describe LogStash::Inputs::Http do
       context "during run" do
         let(:http_server) do
           http_server = double(:http_server)
+          allow(http_server).to receive(:bind)
           allow(http_server).to receive(:close)
           allow(http_server).to receive(:run)
           http_server
