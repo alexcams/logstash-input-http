@@ -1,3 +1,33 @@
+## 3.11.3
+  - Update Netty dependency to 4.1.141.Final [#249](https://github.com/logstash-plugins/logstash-input-http/pull/249)
+
+## 3.11.2
+  - Update Netty dependency to 4.1.138.Final [#242](https://github.com/logstash-plugins/logstash-input-http/pull/242)
+
+## 3.11.1
+  - Update Netty dependency to 4.1.137.Final [#240](https://github.com/logstash-plugins/logstash-input-http/pull/240)
+
+## 3.11.0
+  - Implements a functionality to log HTTP traffic, disabled by default. To unable switch on debug logs. [#237](https://github.com/logstash-plugins/logstash-input-http/pull/237) 
+
+## 3.10.11
+  - Fix to use the `Content-type` declared charset to decode the request body [#232](https://github.com/logstash-plugins/logstash-input-http/pull/232)
+
+## 3.10.10
+  - Update Netty dependency to 4.1.136.Final [#229](https://github.com/logstash-plugins/logstash-input-http/pull/229)
+
+## 3.10.9
+  - Update Netty dependency to 4.1.135.Final [#220](https://github.com/logstash-plugins/logstash-input-http/pull/220)
+
+## 3.10.8
+  - Update Netty dependency to 4.1.134.Final [#218](https://github.com/logstash-plugins/logstash-input-http/pull/218)
+
+## 3.10.7
+  - Update Netty dependency to 4.1.132.Final [#213](https://github.com/logstash-plugins/logstash-input-http/pull/213)
+
+## 3.10.6
+  - Upgrade netty to 4.1.131 [#211](https://github.com/logstash-plugins/logstash-input-http/pull/211)
+
 ## 3.10.5
   - Re-packaging the plugin [#209](https://github.com/logstash-plugins/logstash-input-http/pull/209)
 
